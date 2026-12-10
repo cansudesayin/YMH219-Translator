@@ -1,10 +1,11 @@
 ﻿using System.Net;
+using System.Text;
 using System.Text.Json;
 
 namespace Translator
 {
-    // Bir çevirinin sonucu: kaynak metin, çeviri, diller, eşleşme oranı ve zaman
-    public record CeviriSonucu(string KaynakMetin, string Ceviri, Dil KaynakDil, Dil HedefDil, double EslesmeOrani, DateTime Zaman);
+    // Bir çevirinin sonucu: kaynak metin, çeviri, diller, kullanılan servis ve zaman
+    public record CeviriSonucu(string KaynakMetin, string Ceviri, Dil KaynakDil, Dil HedefDil, string Servis, DateTime Zaman);
 
     // Çeviri sırasında oluşan, kullanıcıya gösterilebilecek hatalar
     public class CeviriHatasi : Exception
@@ -12,12 +13,13 @@ namespace Translator
         public CeviriHatasi(string mesaj, Exception? icHata = null) : base(mesaj, icHata) { }
     }
 
-    // MyMemory çeviri API'sine istek gönderen ve JSON cevabını çözümleyen servis sınıfı.
-    // MyMemory ücretsizdir ve API anahtarı gerektirmez.
+    // Google Translate'in anahtarsız (client=gtx) uç noktasına istek gönderen ve JSON cevabını çözümleyen servis sınıfı.
+    // Not: Bu uç nokta ücretsizdir ve API anahtarı gerektirmez, ancak Google'ın resmi olarak belgelenmiş bir API'si değildir.
     public class CeviriServisi : IDisposable
     {
-        public const int MaksimumUzunluk = 500;   // MyMemory'nin tek istekte kabul ettiği üst sınır
-        private const string ApiAdresi = "https://api.mymemory.translated.net/get";
+        public const int MaksimumUzunluk = 500;
+        public const string ServisAdi = "Google Translate (anahtarsız uç nokta)";
+        private const string ApiAdresi = "https://translate.googleapis.com/translate_a/single";
 
         private readonly HttpClient istemci;
 
@@ -37,12 +39,15 @@ namespace Translator
             if (kaynak.Kod == hedef.Kod)
                 throw new ArgumentException("Kaynak ve hedef dil aynı olamaz.");
 
-            string adres = $"{ApiAdresi}?q={Uri.EscapeDataString(metin)}&langpair={Uri.EscapeDataString(kaynak.Kod + "|" + hedef.Kod)}";
+            // sl = kaynak dil, tl = hedef dil, dt=t = yalnızca çeviri metni istenir
+            string adres = $"{ApiAdresi}?client=gtx&sl={kaynak.Kod}&tl={hedef.Kod}&dt=t&q={Uri.EscapeDataString(metin)}";
 
             string json;
             try
             {
                 using HttpResponseMessage cevap = await istemci.GetAsync(adres);
+                if (cevap.StatusCode == HttpStatusCode.TooManyRequests)
+                    throw new CeviriHatasi("Çok fazla istek gönderildi. Biraz bekleyip tekrar deneyin.");
                 if (!cevap.IsSuccessStatusCode)
                     throw new CeviriHatasi($"Çeviri servisi hata döndürdü (HTTP {(int)cevap.StatusCode}). Daha sonra tekrar deneyin.");
                 json = await cevap.Content.ReadAsStringAsync();
@@ -56,54 +61,37 @@ namespace Translator
                 throw new CeviriHatasi("Çeviri servisi zamanında yanıt vermedi (zaman aşımı). Tekrar deneyin.", ex);
             }
 
-            return CevabiCozumle(json, metin, kaynak, hedef);
+            string ceviri = CevabiCozumle(json);
+            return new CeviriSonucu(metin, ceviri, kaynak, hedef, ServisAdi, DateTime.Now);
         }
 
-        // Örnek cevap: {"responseData":{"translatedText":"Hello","match":1},"responseStatus":200,"responseDetails":""}
-        private static CeviriSonucu CevabiCozumle(string json, string metin, Dil kaynak, Dil hedef)
+        // Örnek cevap: [[["Hello","merhaba",null,null,10]],null,"tr", ...]
+        // İlk eleman, cümle cümle çeviri parçalarının dizisidir; her parçanın ilk elemanı çevrilmiş metindir.
+        private static string CevabiCozumle(string json)
         {
             try
             {
                 using JsonDocument belge = JsonDocument.Parse(json);
                 JsonElement kok = belge.RootElement;
 
-                if (kok.TryGetProperty("quotaFinished", out JsonElement kota) && kota.ValueKind == JsonValueKind.True)
-                    throw new CeviriHatasi("Günlük ücretsiz çeviri sınırı doldu. Yarın tekrar deneyin.");
+                if (kok.ValueKind != JsonValueKind.Array || kok.GetArrayLength() == 0 || kok[0].ValueKind != JsonValueKind.Array)
+                    throw new CeviriHatasi("Çeviri servisinden beklenmeyen bir cevap geldi.");
 
-                int durum = SayiOku(kok, "responseStatus");
-                if (durum != 200)
+                StringBuilder ceviri = new StringBuilder();
+                foreach (JsonElement parca in kok[0].EnumerateArray())
                 {
-                    string ayrinti = kok.TryGetProperty("responseDetails", out JsonElement d) && d.ValueKind == JsonValueKind.String
-                                   ? d.GetString() ?? "" : "";
-                    throw new CeviriHatasi($"Çeviri yapılamadı (servis kodu {durum}). {ayrinti}".Trim());
+                    if (parca.ValueKind == JsonValueKind.Array && parca.GetArrayLength() > 0 && parca[0].ValueKind == JsonValueKind.String)
+                        ceviri.Append(parca[0].GetString());
                 }
 
-                JsonElement veri = kok.GetProperty("responseData");
-                string ceviri = veri.GetProperty("translatedText").GetString() ?? "";
-                double oran = veri.TryGetProperty("match", out JsonElement m) && m.ValueKind == JsonValueKind.Number
-                            ? m.GetDouble() : 0;
-
-                if (ceviri.Trim() == "")
+                if (ceviri.ToString().Trim() == "")
                     throw new CeviriHatasi("Servis boş bir çeviri döndürdü.");
-                if (ceviri.StartsWith("MYMEMORY WARNING", StringComparison.OrdinalIgnoreCase))
-                    throw new CeviriHatasi("Günlük ücretsiz çeviri sınırı doldu. Yarın tekrar deneyin.");
-
-                // Servis bazı karakterleri HTML kodu olarak döndürebilir (ör. &#39;)
-                return new CeviriSonucu(metin, WebUtility.HtmlDecode(ceviri), kaynak, hedef, oran, DateTime.Now);
+                return ceviri.ToString();
             }
-            catch (Exception ex) when (ex is JsonException || ex is KeyNotFoundException || ex is InvalidOperationException)
+            catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException || ex is IndexOutOfRangeException)
             {
                 throw new CeviriHatasi("Çeviri servisinden beklenmeyen bir cevap geldi.", ex);
             }
-        }
-
-        // responseStatus bazen sayı (200), bazen metin ("403") olarak gelir
-        private static int SayiOku(JsonElement kok, string alan)
-        {
-            if (!kok.TryGetProperty(alan, out JsonElement deger)) return 0;
-            if (deger.ValueKind == JsonValueKind.Number) return deger.GetInt32();
-            if (deger.ValueKind == JsonValueKind.String && int.TryParse(deger.GetString(), out int sayi)) return sayi;
-            return 0;
         }
 
         public void Dispose()
